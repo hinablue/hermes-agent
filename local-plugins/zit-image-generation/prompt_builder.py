@@ -1,4 +1,4 @@
-"""Prompt normalization for the ZIT image-generation runner.
+"""Prompt normalization for the ZIT image-generation plugin.
 
 This module deliberately does not perform LLM prompt expansion.  It owns the
 structured JSON contract, canonical serialization, and the JSON-mode guard;

@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""ZIT Image Generation tool.
+"""Read-only Comfy Cloud workflow runner for the ZIT plugin.
 
 Runs the rosie-agent profile's bundled ZIT Comfy Cloud workflows as a first-class
 Hermes tool. The workflow assets are immutable: this module only validates and
@@ -18,19 +17,28 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from agent.secret_scope import get_secret
 from hermes_constants import get_hermes_home
-from tools.registry import registry, tool_error, tool_result
-from tools.zit_prompt_builder import (
+from tools.registry import tool_error, tool_result
+
+from .prompt_builder import (
     PROMPT_JSON_TEMPLATE_SCHEMA,
     resolve_prompt_inputs,
 )
 
 COMFY_CLOUD_HOST = "https://cloud.comfy.org"
+API_KEY_ENV = "COMFY_CLOUD_API_KEY"
+RUNNER_ENV_KEYS = (
+    "PATH", "SystemRoot", "LANG", "LC_ALL",
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+    "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+)
 MAX_SEED = 1_125_899_906_842_624
 DEFAULT_WIDTH = 1024
 DEFAULT_HEIGHT = 1024
 ROSIE_PROMPT_PREFIX = "This is a image about rosie_hsu, "
-VALID_WORKFLOWS = {"rosie", "general", "zit", "deepnight"}
+PROMPT_KEYS = {"rosie": "user_prompt", "general": "prompt", "zit": "user_prompt", "deepnight": "prompt"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 ZIT_IMAGE_GENERATE_SCHEMA = {
@@ -65,7 +73,7 @@ ZIT_IMAGE_GENERATE_SCHEMA = {
             },
             "workflow": {
                 "type": "string",
-                "enum": ["auto", "rosie", "general", "zit", "deepnight"],
+                "enum": ["auto", *PROMPT_KEYS],
                 "description": "Workflow selector. auto infers rosie when the prompt clearly concerns Rosie.",
                 "default": "auto",
             },
@@ -134,10 +142,10 @@ def _contains_rosie_reference(prompt: str) -> bool:
 def resolve_workflow(workflow: Optional[str], prompt: str) -> str:
     """Resolve auto/explicit workflow selection to rosie or general."""
     selected = (workflow or "auto").strip().lower()
-    if selected in VALID_WORKFLOWS:
+    if selected in PROMPT_KEYS:
         return selected
     if selected and selected != "auto":
-        raise ValueError("workflow must be one of: auto, rosie, general, zit, deepnight, krea2")
+        raise ValueError(f"workflow must be one of: {', '.join(['auto', *PROMPT_KEYS])}")
     return "rosie" if _contains_rosie_reference(prompt or "") else "general"
 
 
@@ -174,7 +182,7 @@ def _with_rosie_prompt_prefix(prompt: str) -> str:
 
 def build_runtime_args(*, workflow: str, prompt: str, width: int, height: int, seed: int) -> Dict[str, Any]:
     """Build the --args object for the selected immutable workflow."""
-    prompt_key = "user_prompt" if workflow == "rosie" else "prompt"
+    prompt_key = PROMPT_KEYS[workflow]
     prompt_value = _with_rosie_prompt_prefix(prompt) if workflow == "rosie" else prompt
     return {
         prompt_key: prompt_value,
@@ -203,7 +211,7 @@ def _looks_like_asset_mutation_request(prompt: str) -> bool:
 
 def _validate_assets(workflow: str) -> tuple[Path, Path]:
     workflow_path, schema_path = _asset_paths(workflow)
-    missing = [str(path) for path in (workflow_path, schema_path) if not path.exists()]
+    missing = [str(path) for path in (workflow_path, schema_path) if not path.is_file()]
     if missing:
         raise FileNotFoundError("Missing ZIT workflow asset(s): " + ", ".join(missing))
     return workflow_path, schema_path
@@ -253,12 +261,12 @@ def _copy_to_cache(image_path: Path, *, workflow: str, prompt_id: str) -> Path:
     return dest
 
 
-def check_zit_image_generation_requirements() -> bool:
-    if not os.getenv("COMFY_CLOUD_API_KEY"):
+def check_requirements() -> bool:
+    if not get_secret(API_KEY_ENV):
         return False
-    if not _comfy_runner().exists():
+    if not _comfy_runner().is_file():
         return False
-    for workflow in VALID_WORKFLOWS:
+    for workflow in PROMPT_KEYS:
         try:
             _validate_assets(workflow)
         except FileNotFoundError:
@@ -266,7 +274,7 @@ def check_zit_image_generation_requirements() -> bool:
     return True
 
 
-def _handle_zit_image_generate(args, **kw):
+def generate(args, **_kwargs):
     try:
         prompt, built_prompt_json = resolve_prompt_inputs(args)
     except Exception as exc:
@@ -287,12 +295,12 @@ def _handle_zit_image_generate(args, **kw):
     except Exception as exc:
         return tool_error(str(exc), success=False, error_type="invalid_request")
 
-    api_key = os.getenv("COMFY_CLOUD_API_KEY")
+    api_key = get_secret(API_KEY_ENV)
     if not api_key:
         return tool_error("COMFY_CLOUD_API_KEY is required for ZIT Comfy Cloud generation", success=False)
 
     runner = _comfy_runner()
-    if not runner.exists():
+    if not runner.is_file():
         return tool_error(f"ComfyUI runner not found: {runner}", success=False, error_type="missing_runner")
 
     runtime_args = build_runtime_args(
@@ -308,15 +316,16 @@ def _handle_zit_image_generate(args, **kw):
         str(runner),
         "--workflow", str(workflow_path),
         "--schema", str(schema_path),
-        "--api-key", api_key,
         "--args", json.dumps(runtime_args, ensure_ascii=False),
         "--host", COMFY_CLOUD_HOST,
         "--output-dir", str(output_dir),
         "--ws",
     ]
 
-    env = os.environ.copy()
-    env["COMFY_CLOUD_API_KEY"] = api_key
+    # The ComfyUI runner accepts the key from its environment. Keep it out of
+    # argv and do not forward the gateway's other (possibly cross-profile) secrets.
+    env = {name: os.environ[name] for name in RUNNER_ENV_KEYS if name in os.environ}
+    env[API_KEY_ENV] = api_key
     try:
         completed = subprocess.run(
             cmd,
@@ -331,13 +340,13 @@ def _handle_zit_image_generate(args, **kw):
         return tool_error(f"Failed to run ZIT image generation: {exc}", success=False, error_type="runner_exception")
 
     try:
-        runner_result = _parse_runner_stdout(completed.stdout)
+        runner_result = _parse_runner_stdout(completed.stdout.replace(api_key, "[redacted]"))
     except Exception as exc:
         return tool_error(
             f"Could not parse Comfy runner output: {exc}",
             success=False,
             error_type="runner_output_parse_error",
-            stderr=(completed.stderr or "")[-1000:],
+            stderr=(completed.stderr or "").replace(api_key, "[redacted]")[-1000:],
         )
 
     if completed.returncode != 0 or runner_result.get("status") != "success":
@@ -376,15 +385,3 @@ def _handle_zit_image_generate(args, **kw):
         "outputs": runner_result.get("outputs"),
         "warnings": runner_result.get("warnings") or [],
     })
-
-
-registry.register(
-    name="zit_image_generate",
-    toolset="image_gen",
-    schema=ZIT_IMAGE_GENERATE_SCHEMA,
-    handler=_handle_zit_image_generate,
-    check_fn=check_zit_image_generation_requirements,
-    requires_env=["COMFY_CLOUD_API_KEY"],
-    is_async=False,
-    emoji="🖼️",
-)

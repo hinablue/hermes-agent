@@ -65,7 +65,7 @@
 
 ## Current implementation reality
 
-目前 `tools/zit_prompt_builder.py` 的 Builder 側只做三件事：
+目前 `local-plugins/zit-image-generation/prompt_builder.py` 的 Builder 側只做三件事：
 - 偵測 `用 JSON 生成` / `json生成` 這類流程切換 trigger
 - 提供固定英文 key / 中文 value 的 JSON 模板
 - 對已提供的 `prompt_json` 做 key 順序正規化與序列化

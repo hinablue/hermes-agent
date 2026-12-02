@@ -1,0 +1,9 @@
+name: zit-image-generation
+version: "1.0.0"
+description: Adds a dedicated tool for the profile's immutable ZIT Comfy Cloud workflows.
+author: Hina Chen
+provides_tools:
+  - zit_image_generate
+requires_env:
+  - name: COMFY_CLOUD_API_KEY
+    description: Comfy Cloud API key for this Hermes profile.

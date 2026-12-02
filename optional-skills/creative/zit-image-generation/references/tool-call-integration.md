@@ -11,7 +11,7 @@ Suggested tool arguments:
 ```json
 {
   "prompt": "string",
-  "workflow": "auto | rosie | general",
+  "workflow": "auto | rosie | general | zit | deepnight",
   "width": 1024,
   "height": 1024,
   "seed": 123456789
@@ -52,30 +52,23 @@ A `zit_image_generate` handler should:
 8. Copy the final image to an allowed Hermes media cache location.
 9. Return a JSON result with `success`, `image`, `workflow`, `prompt_id`, `seed`, `width`, and `height`.
 
-## In-repo tool implementation pattern
+## Standalone profile plugin
 
-When adding this as a first-class Hermes runtime tool, use a dedicated module such as:
+This fork keeps the independently installable plugin in `local-plugins/zit-image-generation/`.
+See its `README.md` for install and verification. Register via `ctx.register_tool()` with
+name `zit_image_generate` and toolset `zit_image_gen`. Do not add it to core tool discovery
+or share the built-in `image_gen` toolset: enabling/disabling a plugin can add/remove its
+toolset from saved platform lists. Keep explicit cron toolset selections in sync as well.
 
-```text
-tools/zit_image_generation_tool.py
-tests/tools/test_zit_image_generation_tool.py
-```
-
-Registration pattern:
-- export a `tool_definition()` for the schema
-- export a `handle_zit_image_generate(args)` / handler function that performs validation and execution
-- add `zit_image_generate` to `_HERMES_CORE_TOOLS`
-- add `zit_image_generate` to `TOOLSETS["image_gen"]`
-
-Safety pattern:
+Runner contract:
 - locate the profile with `get_hermes_home()`; do not hard-code `~/.hermes/skills` or `/home/hina/.hermes/skills`
-- build subprocess arguments as a list with `shell=False`
-- pass only `workflow.json`, `schema.json`, cloud host, API key, output dir, websocket flag, and runtime args
+- build subprocess arguments as a list with `shell=False`; pass immutable asset paths and runtime args
+- read the API key with `get_secret()` and pass it only in the child environment, not on the command line
 - reject explicit prompts/requests that ask the tool to modify, patch, regenerate, rename, move, or delete workflow assets before any subprocess starts
 
 Regression tests should cover:
 - `auto` workflow routing for Rosie vs general prompts
-- correct prompt key mapping: `rosie -> user_prompt`, `general -> prompt`
+- match the actual schemas: `rosie` and `zit` use `user_prompt`; `general` and `deepnight` use `prompt`
 - Comfy Cloud command construction without `shell=True`
 - output image copy into Hermes media cache
 - immutable-assets mutation requests are rejected before runner invocation

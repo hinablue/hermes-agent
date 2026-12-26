@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ from typing import Any, Dict, Optional
 
 from agent.secret_scope import get_secret
 from hermes_constants import get_hermes_home
+from hermes_platform import resolver
 from tools.registry import tool_error, tool_result
 
 from .prompt_builder import (
@@ -28,6 +30,7 @@ from .prompt_builder import (
 
 COMFY_CLOUD_HOST = "https://cloud.comfy.org"
 API_KEY_ENV = "COMFY_CLOUD_API_KEY"
+RUNNER_PYTHON_ENV = "ZIT_COMFY_PYTHON"
 RUNNER_ENV_KEYS = (
     "PATH", "SystemRoot", "LANG", "LC_ALL",
     "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -104,6 +107,37 @@ def _skill_dir() -> Path:
 
 def _comfy_runner() -> Path:
     return get_hermes_home() / "skills" / "creative" / "comfyui" / "scripts" / "run_workflow.py"
+
+
+def _runner_python(env: dict[str, str]) -> str:
+    """Require the working Requests transport before submitting a Cloud job."""
+    override = (get_secret(RUNNER_PYTHON_ENV) or "").strip()
+    if override:
+        candidates = (override,)
+    else:
+        # Do not search relative PATH entries or the per-job working directory.
+        path = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
+        lookup = resolver.LookupContext(path=path)
+        candidates = (sys.executable, *resolver.locate_command("python3", lookup).command,
+                      *resolver.locate_command("python", lookup).command)
+    for python in dict.fromkeys(candidates):
+        if not python or not Path(python).is_absolute():
+            continue
+        try:
+            probe = subprocess.run(
+                [python, "-I", "-c", "import sys; assert sys.version_info >= (3, 10); import requests"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=env, timeout=5, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            # Keep the executable spelling: resolving symlinks can bypass a venv.
+            return python
+    raise RuntimeError(
+        "ZIT requires Python 3.10+ with requests. Set ZIT_COMFY_PYTHON in the profile's .env "
+        "to the absolute path of such an interpreter. No Comfy Cloud job was submitted."
+    )
 
 
 def _workflow_dir(workflow: str) -> Path:
@@ -222,14 +256,26 @@ def _parse_runner_stdout(stdout: str) -> Dict[str, Any]:
     if not text:
         raise ValueError("Comfy runner produced empty stdout")
     try:
-        return json.loads(text)
+        result = json.loads(text)
     except json.JSONDecodeError:
         # Be forgiving if a future runner emits incidental text before/after JSON.
         start = text.find("{")
         end = text.rfind("}")
         if start >= 0 and end > start:
-            return json.loads(text[start:end + 1])
-        raise
+            result = json.loads(text[start:end + 1])
+        else:
+            raise
+    if not isinstance(result, dict):
+        raise ValueError("Comfy runner result is not a JSON object")
+    return result
+
+
+def _submitted_prompt_id(stderr: str | bytes | None) -> str | None:
+    # Only extract the handle; stderr can contain signed URLs and credentials.
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    match = re.search(r"\bSubmitted: prompt_id=([A-Za-z0-9_-]{1,128}),", stderr or "")
+    return match[1] if match else None
 
 
 def _first_downloaded_image(outputs: Any) -> Path:
@@ -244,7 +290,7 @@ def _first_downloaded_image(outputs: Any) -> Path:
         path = Path(file_path).expanduser()
         suffix = path.suffix.lower()
         entry_type = str(entry.get("type") or "").lower()
-        if path.exists() and (entry_type == "image" or suffix in IMAGE_SUFFIXES):
+        if (entry_type == "image" or suffix in IMAGE_SUFFIXES) and path.is_file() and path.stat().st_size > 0:
             return path
     raise ValueError("Comfy runner returned no downloaded image file")
 
@@ -303,6 +349,12 @@ def generate(args, **_kwargs):
     if not runner.is_file():
         return tool_error(f"ComfyUI runner not found: {runner}", success=False, error_type="missing_runner")
 
+    env = {name: os.environ[name] for name in RUNNER_ENV_KEYS if name in os.environ}
+    try:
+        python = _runner_python(env)
+    except RuntimeError as exc:
+        return tool_error(str(exc), success=False, error_type="runner_dependency_missing")
+
     runtime_args = build_runtime_args(
         workflow=workflow,
         prompt=prompt,
@@ -311,8 +363,10 @@ def generate(args, **_kwargs):
         seed=seed,
     )
     output_dir = _run_output_dir()
+    metadata = {"workflow": workflow, "width": width, "height": height, "seed": seed}
     cmd = [
-        sys.executable,
+        python,
+        "-I",
         str(runner),
         "--workflow", str(workflow_path),
         "--schema", str(schema_path),
@@ -324,7 +378,6 @@ def generate(args, **_kwargs):
 
     # The ComfyUI runner accepts the key from its environment. Keep it out of
     # argv and do not forward the gateway's other (possibly cross-profile) secrets.
-    env = {name: os.environ[name] for name in RUNNER_ENV_KEYS if name in os.environ}
     env[API_KEY_ENV] = api_key
     try:
         completed = subprocess.run(
@@ -334,10 +387,12 @@ def generate(args, **_kwargs):
             timeout=1200,
             env=env,
         )
-    except subprocess.TimeoutExpired:
-        return tool_error("ZIT image generation timed out", success=False, error_type="timeout")
-    except Exception as exc:
-        return tool_error(f"Failed to run ZIT image generation: {exc}", success=False, error_type="runner_exception")
+    except subprocess.TimeoutExpired as exc:
+        return tool_error("ZIT image generation timed out", success=False, error_type="timeout",
+                          prompt_id=_submitted_prompt_id(exc.stderr), **metadata)
+    except (OSError, ValueError):
+        return tool_error("Failed to start the Comfy runner", success=False, error_type="runner_exception",
+                          **metadata)
 
     try:
         runner_result = _parse_runner_stdout(completed.stdout.replace(api_key, "[redacted]"))
@@ -346,42 +401,43 @@ def generate(args, **_kwargs):
             f"Could not parse Comfy runner output: {exc}",
             success=False,
             error_type="runner_output_parse_error",
-            stderr=(completed.stderr or "").replace(api_key, "[redacted]")[-1000:],
+            prompt_id=_submitted_prompt_id(completed.stderr),
+            **metadata,
         )
 
+    prompt_id = runner_result.get("prompt_id") or _submitted_prompt_id(completed.stderr)
     if completed.returncode != 0 or runner_result.get("status") != "success":
         return tool_result({
             "success": False,
             "image": None,
             "error": runner_result.get("error") or "ZIT image generation failed",
             "error_type": "runner_failed",
-            "workflow": workflow,
             "prompt": prompt,
-            "width": width,
-            "height": height,
-            "seed": seed,
             "runner_status": runner_result.get("status"),
-            "prompt_id": runner_result.get("prompt_id"),
+            "prompt_id": prompt_id,
+            **metadata,
         })
 
     try:
         source_image = _first_downloaded_image(runner_result.get("outputs"))
-        cached_image = _copy_to_cache(source_image, workflow=workflow, prompt_id=runner_result.get("prompt_id") or "")
-    except Exception as exc:
-        return tool_error(str(exc), success=False, error_type="media_cache_error")
+    except (OSError, ValueError):
+        return tool_error("Comfy runner did not download an image. Check the existing Cloud job; do not resubmit.",
+                          success=False, error_type="output_download_error", prompt_id=prompt_id, **metadata)
+    try:
+        cached_image = _copy_to_cache(source_image, workflow=workflow, prompt_id=prompt_id or "")
+    except (OSError, ValueError):
+        return tool_error("Could not copy the downloaded image to the profile media cache", success=False,
+                          error_type="media_cache_error", prompt_id=prompt_id, **metadata)
 
     return tool_result({
         "success": True,
         "image": str(cached_image),
         "provider": "zit",
         "model": workflow,
-        "workflow": workflow,
         "prompt": prompt,
         "built_prompt_json": built_prompt_json,
-        "prompt_id": runner_result.get("prompt_id"),
-        "seed": seed,
-        "width": width,
-        "height": height,
+        "prompt_id": prompt_id,
         "outputs": runner_result.get("outputs"),
         "warnings": runner_result.get("warnings") or [],
+        **metadata,
     })

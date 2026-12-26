@@ -1,5 +1,5 @@
 name: zit-image-generation
-version: "1.0.0"
+version: "1.0.1"
 description: Adds a dedicated tool for the profile's immutable ZIT Comfy Cloud workflows.
 author: Hina Chen
 provides_tools:

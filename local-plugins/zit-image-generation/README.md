@@ -30,6 +30,21 @@ The key is resolved through Hermes's profile secret scope and passed only in the
 runner child's environment. The plugin reads, but never edits, workflow assets.
 The result includes the generated image's profile media-cache path.
 
+### Comfy runner Python
+
+ZIT uses Python 3.10+ with `requests` for Comfy Cloud downloads. Hermes may
+launch the gateway from a bare Python: the plugin checks that interpreter first,
+then `python3`/`python` on the gateway's `PATH`. Checks run without the Cloud key.
+To choose an interpreter explicitly, set `ZIT_COMFY_PYTHON` to an absolute path
+in this profile's `.env` (for example `/path/to/venv/bin/python`). Verify it with
+`/path/to/venv/bin/python -I -c 'import requests'`. An invalid override or missing
+dependency fails before submission; the plugin does not install packages or fall
+back to `urllib`.
+
+Keep the `prompt_id` and `seed` from any download/cache failure. Check/download
+that existing Cloud job rather than submitting the generation again. Runner
+stderr is not returned because it may contain signed download URLs.
+
 ## Offline verification
 
 ```sh

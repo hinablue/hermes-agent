@@ -2,7 +2,11 @@
 
 import json
 import shutil
+import subprocess
+import sys
+import venv
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +16,7 @@ TOOL = "zit_image_generate"
 TOOLSET = "zit_image_gen"
 KEY = "COMFY_CLOUD_API_KEY"
 FIXTURE_KEY = "fixture-zit-key"
+PYTHON_ENV = "ZIT_COMFY_PYTHON"
 
 RUNNER = '''\
 import argparse
@@ -81,7 +86,7 @@ def _discord_tools():
 
 def test_missing_cloud_key_hides_only_zit(zit_home):
     from agent.runtime_scope import bind_profile_scope
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     with bind_profile_scope(zit_home, hydrate_secrets=False):
         selected, defs = _discord_tools()
@@ -154,3 +159,73 @@ def test_asset_edit_is_refused_before_runner(zit_home):
 
     assert result["error_type"] == "immutable_assets_policy"
     assert not (zit_home / "cache" / PLUGIN).exists()
+
+
+def _call_rosie(zit_home, *, python=None):
+    from agent.runtime_scope import bind_profile_scope
+    from model_tools import handle_function_call
+
+    env = f"{KEY}={FIXTURE_KEY}\n"
+    if python is not None:
+        env += f'{PYTHON_ENV}="{python.as_posix()}"\n'
+    (zit_home / ".env").write_text(env, encoding="utf-8")
+    with bind_profile_scope(zit_home, hydrate_secrets=False):
+        selected, defs = _discord_tools()
+        return json.loads(handle_function_call(TOOL, {
+            "prompt": "Rosie drinks tea by the river", "workflow": "rosie", "seed": 42,
+        }, enabled_toolsets=selected, enabled_tools=list(defs)))
+
+
+def test_bare_gateway_uses_requests_python_from_its_path(zit_home, tmp_path, monkeypatch):
+    from agent.runtime_scope import bind_profile_scope
+    from tools.registry import registry
+
+    bare = tmp_path / "bare-python"
+    venv.EnvBuilder(with_pip=False).create(bare)
+    bare_python = bare / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.run([str(bare_python), "-I", "-c", "import requests"], check=True, capture_output=True)
+    original = Path(sys.executable)
+    runner = zit_home / "skills/creative/comfyui/scripts/run_workflow.py"
+    runner.write_text(RUNNER.replace("import argparse", "import argparse\nimport requests"), encoding="utf-8")
+    (zit_home / ".env").write_text(f"{KEY}={FIXTURE_KEY}\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", str(original.parent))
+
+    with bind_profile_scope(zit_home, hydrate_secrets=False):
+        _discord_tools()
+        entry = registry.get_entry(TOOL)
+        assert entry is not None
+        handler = entry.handler
+        # Only the plugin's interpreter view is bare; do not redirect Hermes itself.
+        monkeypatch.setitem(handler.__globals__, "sys", SimpleNamespace(executable=str(bare_python)))
+        result = json.loads(handler({"prompt": "Rosie at the window", "workflow": "rosie", "seed": 42}))
+
+    assert result["success"], result
+    assert Path(result["image"]).read_bytes() == b"fixture-image"
+
+
+def test_explicit_missing_runner_python_fails_before_workflow(zit_home, tmp_path):
+    result = _call_rosie(zit_home, python=tmp_path / "missing-python")
+    assert result["error_type"] == "runner_dependency_missing"
+    assert "ZIT_COMFY_PYTHON" in result["error"]
+    assert not (zit_home / "cache" / PLUGIN).exists()
+
+
+@pytest.mark.parametrize(("stdout", "error_type"), [
+    ('print(json.dumps({"status": "success", "prompt_id": "fixture-id", "outputs": []}))', "output_download_error"),
+    ('print("runner produced no JSON")', "runner_output_parse_error"),
+])
+def test_failed_download_keeps_existing_job_handle_without_leaking_urls(zit_home, stdout, error_type):
+    runner = zit_home / "skills/creative/comfyui/scripts/run_workflow.py"
+    runner.write_text(
+        "import json, sys\n"
+        "print('Submitted: prompt_id=fixture-id, waiting', file=sys.stderr)\n"
+        "print('WARN: failed to download: HTTP 403 https://storage.invalid/object?token=signed-secret', file=sys.stderr)\n"
+        + stdout + "\n", encoding="utf-8",
+    )
+    result = _call_rosie(zit_home)
+    assert result["success"] is False
+    assert result["prompt_id"] == "fixture-id" and result["seed"] == 42 and result["workflow"] == "rosie"
+    assert result["error_type"] == error_type
+    assert "signed-secret" not in json.dumps(result)
+    assert len(list((zit_home / "cache" / PLUGIN).glob("run_*"))) == 1
